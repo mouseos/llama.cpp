@@ -1610,6 +1610,37 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(weights, "ffn_moe_weights_scaled", il);
     }
 
+    // Dynamic expert pruning for memory-bound MoE decode: per token, drop experts whose
+    // (normalized) routing weight is below a threshold and redirect their slot onto the top
+    // expert (slot 0, the argmax). mul_mat_id then reads fewer *unique* expert weights while
+    // the dropped slots carry zero weight, so the result is unchanged except for the pruned
+    // low-weight contributions. Gated by LLAMA_MOE_PRUNE_THRESHOLD (0 = disabled).
+    {
+        static const float moe_prune_thr = []() {
+            const char * s = getenv("LLAMA_MOE_PRUNE_THRESHOLD");
+            return s ? (float) atof(s) : 0.0f;
+        }();
+        if (moe_prune_thr > 0.0f && n_expert_used > 1) {
+            ggml_tensor * w2  = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens); // [n_expert_used, n_tokens]
+            ggml_tensor * thr = ggml_fill(ctx0, ggml_dup(ctx0, w2), moe_prune_thr);
+            ggml_tensor * mask = ggml_step(ctx0, ggml_sub(ctx0, w2, thr)); // 1 where kept (slot 0 = max is always kept)
+
+            // remap ids: new_id = top_id + mask * (id - top_id); top_id = slot 0 broadcast
+            ggml_tensor * ids_f = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32); // [n_expert_used, n_tokens]
+            ggml_tensor * top_f = ggml_view_2d(ctx0, ids_f, 1, n_tokens, ids_f->nb[1], 0);
+            top_f = ggml_repeat(ctx0, top_f, ids_f);
+            ggml_tensor * new_ids_f = ggml_add(ctx0, top_f, ggml_mul(ctx0, mask, ggml_sub(ctx0, ids_f, top_f)));
+            selected_experts = ggml_cast(ctx0, new_ids_f, GGML_TYPE_I32);
+            cb(selected_experts, "ffn_moe_topk_pruned", il);
+
+            // zero dropped weights and renormalize so kept weights sum to 1
+            ggml_tensor * wpr  = ggml_mul(ctx0, w2, mask);
+            ggml_tensor * wsum = ggml_clamp(ctx0, ggml_sum_rows(ctx0, wpr), 6.103515625e-5, INFINITY);
+            weights = ggml_reshape_3d(ctx0, ggml_div(ctx0, wpr, wsum), 1, n_expert_used, n_tokens);
+            cb(weights, "ffn_moe_weights_pruned", il);
+        }
+    }
+
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
 
