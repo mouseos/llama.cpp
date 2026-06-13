@@ -1,5 +1,9 @@
 #include "models.h"
 
+#include <set>
+#include <string>
+#include <cstdlib>
+
 void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
     ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl, hparams.n_layer());
@@ -199,7 +203,30 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
         inp_per_layer = project_per_layer_inputs(inpL, inp_per_layer);
     }
 
+    // depth pruning (SWIFT/LayerSkip style): skip whole transformer layers listed in
+    // LLAMA_SKIP_LAYERS (comma-separated indices). The residual stream passes through
+    // unchanged. First/last layers are never skipped to keep IO/embedding bookkeeping intact.
+    // GGUF unchanged; runtime only.
+    static const std::set<int> skip_layers = []() {
+        std::set<int> s;
+        if (const char * e = getenv("LLAMA_SKIP_LAYERS")) {
+            std::string v(e); size_t p = 0;
+            while (p < v.size()) {
+                size_t c = v.find(',', p);
+                std::string tok = v.substr(p, c == std::string::npos ? c : c - p);
+                if (!tok.empty()) s.insert(atoi(tok.c_str()));
+                if (c == std::string::npos) break;
+                p = c + 1;
+            }
+        }
+        return s;
+    }();
+
     for (int il = 0; il < n_layer; ++il) {
+        if (il > 0 && il < n_layer - 1 && skip_layers.count(il)) {
+            res->t_layer_inp[il] = inpL;
+            continue;
+        }
         const int64_t n_embd_head = hparams.n_embd_head_k(il);
         GGML_ASSERT(n_embd_head == hparams.n_embd_head_v(il));
 
